@@ -1,5 +1,5 @@
 # ArtShout
-A small FOSS SHOUTcast v1 microphone encoder for Android (AAC-LC, 44.1 kHz mono).
+A small FOSS SHOUTcast v1 microphone encoder for Android (MP3 via LAME, or AAC-LC; 44.1 kHz mono). LAME 3.100 (LGPL) is downloaded and compiled during the build.
 
 ## Build
 Push this folder to a GitHub repo, open **Actions → Build APK**, and download the `ArtShout-debug` artifact.

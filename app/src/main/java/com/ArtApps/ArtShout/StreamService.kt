@@ -20,6 +20,13 @@ data class StreamState(val status: Status = Status.IDLE, val level: Float = 0f, 
 
 private const val RATE = 44100
 
+object Lame {
+    init { System.loadLibrary("artlame") }
+    external fun open(rate: Int, kbps: Int): Long
+    external fun encode(handle: Long, pcm: ShortArray, count: Int, out: ByteArray): Int
+    external fun close(handle: Long)
+}
+
 class StreamService : Service() {
     companion object { val state = MutableStateFlow(StreamState()) }
 
@@ -63,6 +70,10 @@ class StreamService : Service() {
     private fun stream(cfg: Bundle) {
         var recorder: AudioRecord? = null
         var codec: MediaCodec? = null
+        var lame = 0L
+        var sending = false
+        val mp3 = cfg.getBoolean("mp3", true)
+        val rate = cfg.getInt("bitrate", 128)
         var error: String? = null
         val wake = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ArtShout:stream")
@@ -81,16 +92,56 @@ class StreamService : Service() {
             check(reply.startsWith("OK")) { "Server refused: ${reply.ifBlank { "no reply" }}" }
             out.write(("icy-name:${text("name")}\r\nicy-genre:${text("genre")}\r\nicy-url:\r\n" +
                 "icy-pub:${if (cfg.getBoolean("public")) 1 else 0}\r\nicy-br:$kbps\r\n" +
-                "content-type:audio/aacp\r\n\r\n").toByteArray())
+                "content-type:${if (mp3) "audio/mpeg" else "audio/aacp"}\r\n\r\n").toByteArray())
+            sending = true
 
-            val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, RATE, 1).apply {
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, kbps * 1000)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4096)
+            val encode: (ShortArray, Int) -> Unit
+            if (mp3) {
+                lame = Lame.open(RATE, kbps)
+                check(lame != 0L) { "MP3 encoder failed to start" }
+                val frames = ByteArray(9000)
+                encode = { pcm, n ->
+                    val size = Lame.encode(lame, pcm, n, frames)
+                    check(size >= 0) { "MP3 encoding failed ($size)" }
+                    out.write(frames, 0, size)
+                }
+            } else {
+                val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, RATE, 1).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE, kbps * 1000)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4096)
+                }
+                val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).also { codec = it }
+                enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                enc.start()
+                val info = MediaCodec.BufferInfo()
+                var samples = 0L
+                fun drain() {
+                    var o = enc.dequeueOutputBuffer(info, 0)
+                    while (o >= 0) {
+                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0) {
+                            val frame = ByteArray(info.size + 7)
+                            adts(frame)
+                            enc.getOutputBuffer(o)!!.apply { position(info.offset) }.get(frame, 7, info.size)
+                            out.write(frame)
+                        }
+                        enc.releaseOutputBuffer(o, false)
+                        o = enc.dequeueOutputBuffer(info, 0)
+                    }
+                }
+                encode = { pcm, n ->
+                    var i = enc.dequeueInputBuffer(10_000)
+                    while (i < 0 && !stopping) { drain(); i = enc.dequeueInputBuffer(10_000) }
+                    if (i >= 0) {
+                        val buf = enc.getInputBuffer(i)!!
+                        buf.clear()
+                        buf.order(java.nio.ByteOrder.nativeOrder()).asShortBuffer().put(pcm, 0, n)
+                        enc.queueInputBuffer(i, 0, n * 2, samples * 1_000_000 / RATE, 0)
+                        samples += n
+                    }
+                    drain()
+                }
             }
-            val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).also { codec = it }
-            enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            enc.start()
 
             val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             val rec = AudioRecord(MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO,
@@ -99,40 +150,23 @@ class StreamService : Service() {
             check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Microphone is unavailable" }
 
             val pcm = ShortArray(1024)
-            val info = MediaCodec.BufferInfo()
-            var samples = 0L
             while (!stopping) {
-                val i = enc.dequeueInputBuffer(10_000)
-                if (i >= 0) {
-                    val n = rec.read(pcm, 0, pcm.size)
-                    check(n >= 0) { "Microphone read failed ($n)" }
-                    val buf = enc.getInputBuffer(i)!!
-                    buf.clear()
-                    buf.order(java.nio.ByteOrder.nativeOrder()).asShortBuffer().put(pcm, 0, n)
-                    enc.queueInputBuffer(i, 0, n * 2, samples * 1_000_000 / RATE, 0)
-                    samples += n
-                    var peak = 1
-                    for (k in 0 until n) peak = maxOf(peak, abs(pcm[k].toInt()))
-                    val level = ((20 * log10(peak / 32768f) + 48) / 48).coerceIn(0f, 1f)
-                    state.value = StreamState(Status.LIVE, level)
-                }
-                var o = enc.dequeueOutputBuffer(info, 0)
-                while (o >= 0) {
-                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0) {
-                        val frame = ByteArray(info.size + 7)
-                        adts(frame)
-                        enc.getOutputBuffer(o)!!.apply { position(info.offset) }.get(frame, 7, info.size)
-                        out.write(frame)
-                    }
-                    enc.releaseOutputBuffer(o, false)
-                    o = enc.dequeueOutputBuffer(info, 0)
-                }
+                val n = rec.read(pcm, 0, pcm.size)
+                check(n >= 0) { "Microphone read failed ($n)" }
+                encode(pcm, n)
+                var peak = 1
+                for (k in 0 until n) peak = maxOf(peak, abs(pcm[k].toInt()))
+                state.value = StreamState(Status.LIVE, ((20 * log10(peak / 32768f) + 48) / 48).coerceIn(0f, 1f))
             }
         } catch (e: Exception) {
-            if (!stopping) error = e.message ?: e.javaClass.simpleName
+            if (!stopping) error = if (sending && e is java.io.IOException)
+                "Server closed the stream (${e.message}). Check that it allows ${if (mp3) "MP3" else "AAC"} at $rate kbps " +
+                    "and has no other source connected."
+                else e.message ?: e.javaClass.simpleName
         } finally {
             runCatching { recorder?.release() }
             runCatching { codec?.release() }
+            if (lame != 0L) Lame.close(lame)
             runCatching { socket?.close() }
             if (wake.isHeld) wake.release()
             stopForeground(STOP_FOREGROUND_REMOVE)

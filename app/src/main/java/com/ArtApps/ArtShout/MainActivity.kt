@@ -58,6 +58,7 @@ private fun App() {
     var genre by remember { mutableStateOf(prefs.getString("genre", "Various")!!) }
     var bitrate by remember { mutableIntStateOf(prefs.getInt("bitrate", 128)) }
     var public by remember { mutableStateOf(prefs.getBoolean("public", false)) }
+    var mp3 by remember { mutableStateOf(prefs.getBoolean("mp3", true)) }
     val state by StreamService.state.collectAsState()
     val idle = state.status == Status.IDLE
     val portNumber = port.toIntOrNull()?.takeIf { it in 1..65534 }
@@ -65,11 +66,11 @@ private fun App() {
     fun start() {
         prefs.edit().putString("host", host.trim()).putString("port", port)
             .putString("password", password).putString("name", name).putString("genre", genre)
-            .putInt("bitrate", bitrate).putBoolean("public", public).apply()
+            .putInt("bitrate", bitrate).putBoolean("public", public).putBoolean("mp3", mp3).apply()
         context.startForegroundService(Intent(context, StreamService::class.java)
             .putExtra("host", host.trim()).putExtra("port", portNumber!!)
             .putExtra("password", password).putExtra("name", name).putExtra("genre", genre)
-            .putExtra("bitrate", bitrate).putExtra("public", public))
+            .putExtra("bitrate", bitrate).putExtra("public", public).putExtra("mp3", mp3))
     }
 
     var denied by remember { mutableStateOf(false) }
@@ -124,7 +125,11 @@ private fun App() {
         field("Station name", name, { name = it })
         field("Genre", genre, { genre = it })
 
-        Text("Bitrate in kbps (AAC, mono)")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(if (mp3) "Format: MP3" else "Format: AAC (turn on for MP3)", Modifier.weight(1f))
+            Switch(mp3, { mp3 = it }, enabled = idle)
+        }
+        Text("Bitrate in kbps (mono)")
         val rates = listOf(64, 96, 128)
         Row(horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)) {
             rates.forEachIndexed { i, rate ->
